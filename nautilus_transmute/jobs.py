@@ -1,5 +1,7 @@
 """Plumbing shared by every action: running the tools, work folders, output names, the
 error log and the progress notification."""
+import ctypes
+import errno
 import itertools
 import os
 import shutil
@@ -20,6 +22,13 @@ LOG = CACHE / "errors.log"
 LOG_LIMIT = 1024 * 1024  # then it starts over, keeping the previous one as errors.log.old
 WORKERS = min(8, os.cpu_count() or 1)
 APP_NAME = "Transmute"
+
+try:
+    _renameat2 = ctypes.CDLL(None, use_errno=True).renameat2  # glibc 2.28+
+    _renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+except (OSError, AttributeError):
+    _renameat2 = None
+AT_FDCWD, RENAME_NOREPLACE = -100, 1
 
 _log_lock = threading.Lock()
 _work_dirs = set()
@@ -117,10 +126,8 @@ def abort(signum, _frame):
 def publish(out, src, stem, suffix):
     """Moves the finished `out` next to `src` under the first free name among
     `stem + suffix`, `stem (1) + suffix`..., with the original's dates so the two sort
-    together, and its permissions. Returns the new path.
-
-    The name is claimed by creating it exclusively, then replaced: nothing that exists
-    can be overwritten, not even a file made at the same moment by another program."""
+    together, and its permissions. Returns the new path. Nothing that exists can be
+    overwritten, not even a file made at the same moment by another program."""
     st = src.stat()
     if not out.is_dir():
         os.chmod(out, st.st_mode & 0o666)  # a private file stays private
@@ -128,11 +135,26 @@ def publish(out, src, stem, suffix):
     for n in itertools.count():
         dst = src.parent / (f"{stem}{suffix}" if n == 0 else f"{stem} ({n}){suffix}")
         try:
-            dst.mkdir() if out.is_dir() else dst.touch(exist_ok=False)
+            move_new(out, dst)
         except FileExistsError:
             continue
-        out.replace(dst)
         return dst
+
+
+def move_new(src, dst):
+    """Moves `src` to `dst`, or raises FileExistsError if `dst` exists.
+
+    Done in one step, so the file appears whole. Only where the filesystem can't (NFS) is
+    the name claimed with an empty file first, then replaced: Nautilus takes that empty
+    file for a text document, and keeps thinking so until it restarts."""
+    if _renameat2:
+        if _renameat2(AT_FDCWD, os.fsencode(src), AT_FDCWD, os.fsencode(dst), RENAME_NOREPLACE) == 0:
+            return
+        err = ctypes.get_errno()
+        if err not in (errno.EINVAL, errno.ENOSYS):  # EINVAL: not supported by this filesystem
+            raise OSError(err, os.strerror(err), str(dst))  # FileExistsError for EEXIST
+    dst.mkdir() if src.is_dir() else dst.touch(exist_ok=False)
+    src.replace(dst)
 
 
 def format_size(size):

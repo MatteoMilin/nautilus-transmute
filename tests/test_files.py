@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from nautilus_transmute import pdf
 
@@ -39,6 +40,19 @@ class Publish(TempDir):
         self.assertEqual(dst.name, "photo (2).png")
         self.assertEqual(dst.read_bytes(), b"new")
         self.assertEqual(taken.read_bytes(), b"someone else's")
+
+    def test_never_overwrites_without_renameat2(self):  # NFS
+        with mock.patch.object(jobs, "_renameat2", None):
+            self.test_never_overwrites()
+
+    def test_appears_whole(self):
+        """No empty file under the final name, even for a moment: Nautilus would take it
+        for a text document."""
+        src = self.file("clip.mp4")
+        with mock.patch.object(Path, "touch", side_effect=AssertionError("empty placeholder")), \
+                jobs.work_dir(self.dir) as work:
+            dst = jobs.publish(self.file(work / "out.mp4", b"video"), src, "clip (reduced)", ".mp4")
+        self.assertEqual(dst.read_bytes(), b"video")
 
     def test_keeps_dates_and_permissions(self):
         src = self.file("song.mp3")
